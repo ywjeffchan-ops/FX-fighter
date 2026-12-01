@@ -310,6 +310,16 @@ def main() -> None:
 
     append_csv_rows(log_rows)
 
+    # 每次巡檢結束發送一則簡短摘要（無論是否有下單）
+    executed_count = sum(1 for r in log_rows if r["execution"] in ("BUY_SUBMITTED", "SELL_SUBMITTED"))
+    if sorted_symbols:
+        top_sym = sorted_symbols[0]
+        top_sig = signals[top_sym]
+        notify_discord(
+            f"**[巡檢完成]** 掃描 `{len(log_rows)}` 檔 | 本輪下單 `{executed_count}` 筆\n"
+            f"最高關注標的：`{top_sym}`（`{top_sig.action}` / 信心度 `{top_sig.confidence}%`）— {top_sig.reason}"
+        )
+
 
 if __name__ == "__main__":
     main()
