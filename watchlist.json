@@ -1,0 +1,18 @@
+{
+  "AAPL": "Tech",
+  "MSFT": "Tech",
+  "GOOGL": "Tech",
+  "AMZN": "Tech",
+  "META": "Tech",
+  "NVDA": "Semi",
+  "AMD": "Semi",
+  "AVGO": "Semi",
+  "TSM": "Semi",
+  "TSLA": "Momentum",
+  "PLTR": "Momentum",
+  "COIN": "Momentum",
+  "NFLX": "Momentum",
+  "QQQ": "ETF",
+  "SPY": "ETF",
+  "IWM": "ETF"
+}

@@ -1,5 +1,7 @@
 import csv
+import json
 import os
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
@@ -24,12 +26,15 @@ from pydantic import BaseModel, Field, field_validator
 load_dotenv()
 
 # ================= 策略與風控參數 =================
-WATCHLIST = ["NVDA", "AAPL", "MSFT", "TSLA", "QQQ"]  # 監控標的池
-MAX_POSITIONS = 3          # 最多同時持有幾檔股票
-ALLOCATION_PER_TRADE = 5000.0  # 單檔目標投入金額（美元），自動向下取整股
-MIN_CONFIDENCE = 75        # 觸發下單的最低 AI 信心分數
-TAKE_PROFIT_PCT = 0.05     # 止盈 +5%
-STOP_LOSS_PCT = 0.03       # 止損 -3%
+MAX_POSITIONS = 3            # 最多同時持有幾檔股票
+MAX_PER_SECTOR = 1           # 單一板塊最多同時持有幾檔（分散風險）
+ALLOCATION_PER_TRADE = 5000.0  # 單檔目標投入金額（美元）
+MIN_CONFIDENCE = 75          # 觸發下單的最低 AI 信心分數
+TAKE_PROFIT_PCT = 0.05       # 止盈 +5%
+STOP_LOSS_PCT = 0.03         # 止損 -3%
+MAX_WORKERS = 5              # DeepSeek 併發請求執行緒數
+
+WATCHLIST_FILE = Path("watchlist.json")
 LOG_FILE = Path("trade_log.csv")
 NY_TZ = ZoneInfo("America/New_York")
 # =================================================
@@ -60,6 +65,11 @@ class TradeSignal(BaseModel):
         return str(v).strip().upper()
 
 
+def load_watchlist() -> dict[str, str]:
+    with WATCHLIST_FILE.open("r", encoding="utf-8") as f:
+        return json.load(f)
+
+
 def notify_discord(message: str) -> None:
     webhook = os.environ.get("DISCORD_WEBHOOK_URL")
     if webhook:
@@ -69,11 +79,14 @@ def notify_discord(message: str) -> None:
             print(f"[警告] Discord 通知發送失敗: {e}")
 
 
-def append_csv_log(row: dict) -> None:
+def append_csv_rows(rows: list[dict]) -> None:
+    if not rows:
+        return
     file_exists = LOG_FILE.exists()
     fieldnames = [
         "timestamp_ny",
         "symbol",
+        "sector",
         "close_price",
         "has_position",
         "action",
@@ -86,11 +99,10 @@ def append_csv_log(row: dict) -> None:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         if not file_exists:
             writer.writeheader()
-        writer.writerow(row)
+        writer.writerows(rows)
 
 
 def get_watchlist_bars(symbols: list[str], days: int = 12) -> dict[str, tuple[list[str], float]]:
-    # 往前推 16 分鐘避開 Alpaca 免費版最近 15 分鐘 SIP 限制
     end = datetime.now(timezone.utc) - timedelta(minutes=16)
     start = end - timedelta(days=days)
     req = StockBarsRequest(
@@ -160,96 +172,133 @@ def main() -> None:
         print("美股目前休市，略過執行。")
         return
 
+    watchlist_map = load_watchlist()
+    symbols = list(watchlist_map.keys())
     now_ny = datetime.now(NY_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+    # 讀取帳戶可用資金、現有持倉與未成交委託
+    account = trading_client.get_account()
+    buying_power = float(account.buying_power)
     positions = {p.symbol: float(p.qty) for p in trading_client.get_all_positions()}
     open_order_symbols = {
         o.symbol for o in trading_client.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
     }
 
-    bars_map = get_watchlist_bars(WATCHLIST)
+    # 統計目前各板塊已持倉數量
+    sector_counts: dict[str, int] = {}
+    for held_sym in positions:
+        sec = watchlist_map.get(held_sym, "Other")
+        sector_counts[sec] = sector_counts.get(sec, 0) + 1
 
-    for symbol in WATCHLIST:
-        if symbol not in bars_map:
-            print(f"[{symbol}] 無法取得足夠 K 線資料，略過。")
-            continue
+    # 1. 單次批次拉取所有標的 K 線
+    bars_map = get_watchlist_bars(symbols)
 
-        bar_lines, last_close = bars_map[symbol]
+    # 2. 多執行緒併發向 DeepSeek 取得決策
+    signals: dict[str, TradeSignal] = {}
+    log_rows: list[dict] = []
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_to_sym = {
+            executor.submit(ask_ai, sym, bars_map[sym][0], sym in positions): sym
+            for sym in symbols
+            if sym in bars_map
+        }
+        for future in as_completed(future_to_sym):
+            sym = future_to_sym[future]
+            try:
+                signals[sym] = future.result()
+            except Exception as e:
+                print(f"[{sym}] DeepSeek API 呼叫失敗: {e}")
+                log_rows.append({
+                    "timestamp_ny": now_ny,
+                    "symbol": sym,
+                    "sector": watchlist_map[sym],
+                    "close_price": bars_map[sym][1],
+                    "has_position": sym in positions,
+                    "action": "ERROR",
+                    "confidence": 0,
+                    "execution": "API_ERROR",
+                    "qty": 0,
+                    "reason": str(e)[:100],
+                })
+
+    # 3. 依信心度由高到低排序處理下單（優先買入最強信號）
+    sorted_symbols = sorted(
+        signals.keys(),
+        key=lambda s: signals[s].confidence,
+        reverse=True,
+    )
+
+    for symbol in sorted_symbols:
+        signal = signals[symbol]
+        sector = watchlist_map[symbol]
+        _, last_close = bars_map[symbol]
         has_pos = symbol in positions
         has_pending = symbol in open_order_symbols
 
-        try:
-            signal = ask_ai(symbol, bar_lines, has_pos)
-        except Exception as e:
-            print(f"[{symbol}] DeepSeek API 呼叫失敗: {e}")
-            append_csv_log({
-                "timestamp_ny": now_ny,
-                "symbol": symbol,
-                "close_price": last_close,
-                "has_position": has_pos,
-                "action": "ERROR",
-                "confidence": 0,
-                "execution": "API_ERROR",
-                "qty": 0,
-                "reason": str(e)[:100],
-            })
-            continue
-
-        print(f"[{symbol}] 收盤={last_close} | 持倉={has_pos} | 決策={signal.action} ({signal.confidence}%) - {signal.reason}")
+        print(
+            f"[{symbol} | {sector}] 收盤={last_close} | 持倉={has_pos} | "
+            f"決策={signal.action} ({signal.confidence}%) - {signal.reason}"
+        )
 
         execution = "SKIPPED"
         trade_qty = 0
 
-        # 買入邏輯：無持倉、無掛單、未達最大持倉上限、信心度達標
-        if (
-            signal.action == "BUY"
-            and not has_pos
-            and not has_pending
-            and len(positions) < MAX_POSITIONS
-            and signal.confidence >= MIN_CONFIDENCE
-        ):
-            qty = int(ALLOCATION_PER_TRADE // last_close)
-            if qty >= 1:
-                tp_price = round(last_close * (1 + TAKE_PROFIT_PCT), 2)
-                sl_price = round(last_close * (1 - STOP_LOSS_PCT), 2)
-                order_req = MarketOrderRequest(
-                    symbol=symbol,
-                    qty=qty,
-                    side=OrderSide.BUY,
-                    time_in_force=TimeInForce.DAY,
-                    order_class=OrderClass.BRACKET,
-                    take_profit=TakeProfitRequest(limit_price=tp_price),
-                    stop_loss=StopLossRequest(stop_price=sl_price),
-                )
-                order = trading_client.submit_order(order_req)
-                positions[symbol] = float(qty)
-                execution = "BUY_SUBMITTED"
-                trade_qty = qty
-
-                notify_discord(
-                    f"**[模擬盤買入]** `{symbol}` x {qty} 股\n"
-                    f"參考價: `${last_close}` | 止盈: `${tp_price}` | 止損: `${sl_price}`\n"
-                    f"信心度: `{signal.confidence}%` | 單號: `{order.id}`\n"
-                    f"理由: {signal.reason}"
-                )
-            else:
-                execution = "INSUFFICIENT_ALLOCATION"
-
-        # 賣出邏輯：已有持倉且信心度達標（先撤銷未成交止盈止損子單再平倉）
-        elif signal.action == "SELL" and has_pos and signal.confidence >= MIN_CONFIDENCE:
+        # 賣出邏輯優先執行（釋放倉位名額與資金）
+        if signal.action == "SELL" and has_pos and signal.confidence >= MIN_CONFIDENCE:
             cancel_symbol_open_orders(symbol)
             trading_client.close_position(symbol)
             trade_qty = int(positions.pop(symbol, 0))
+            sector_counts[sector] = max(0, sector_counts.get(sector, 1) - 1)
             execution = "SELL_SUBMITTED"
 
             notify_discord(
-                f"**[模擬盤平倉]** `{symbol}` ({trade_qty} 股)\n"
+                f"**[模擬盤平倉]** `{symbol}` ({sector}) x {trade_qty} 股\n"
                 f"參考價: `${last_close}` | 信心度: `{signal.confidence}%`\n"
                 f"理由: {signal.reason}"
             )
 
-        append_csv_log({
+        # 買入邏輯：檢查總持倉上限、板塊上限、可用購買力與信心度
+        elif signal.action == "BUY" and not has_pos and not has_pending and signal.confidence >= MIN_CONFIDENCE:
+            if len(positions) >= MAX_POSITIONS:
+                execution = "MAX_POSITIONS_REACHED"
+            elif sector_counts.get(sector, 0) >= MAX_PER_SECTOR:
+                execution = "SECTOR_LIMIT_REACHED"
+            else:
+                qty = int(ALLOCATION_PER_TRADE // last_close)
+                est_cost = qty * last_close
+                if qty >= 1 and buying_power >= est_cost:
+                    tp_price = round(last_close * (1 + TAKE_PROFIT_PCT), 2)
+                    sl_price = round(last_close * (1 - STOP_LOSS_PCT), 2)
+                    order_req = MarketOrderRequest(
+                        symbol=symbol,
+                        qty=qty,
+                        side=OrderSide.BUY,
+                        time_in_force=TimeInForce.DAY,
+                        order_class=OrderClass.BRACKET,
+                        take_profit=TakeProfitRequest(limit_price=tp_price),
+                        stop_loss=StopLossRequest(stop_price=sl_price),
+                    )
+                    order = trading_client.submit_order(order_req)
+                    positions[symbol] = float(qty)
+                    sector_counts[sector] = sector_counts.get(sector, 0) + 1
+                    buying_power -= est_cost
+                    execution = "BUY_SUBMITTED"
+                    trade_qty = qty
+
+                    notify_discord(
+                        f"**[模擬盤買入]** `{symbol}` ({sector}) x {qty} 股\n"
+                        f"參考價: `${last_close}` | 止盈: `${tp_price}` | 止損: `${sl_price}`\n"
+                        f"信心度: `{signal.confidence}%` | 單號: `{order.id}`\n"
+                        f"理由: {signal.reason}"
+                    )
+                else:
+                    execution = "INSUFFICIENT_FUNDS_OR_QTY"
+
+        log_rows.append({
             "timestamp_ny": now_ny,
             "symbol": symbol,
+            "sector": sector,
             "close_price": last_close,
             "has_position": has_pos,
             "action": signal.action,
@@ -258,6 +307,8 @@ def main() -> None:
             "qty": trade_qty,
             "reason": signal.reason,
         })
+
+    append_csv_rows(log_rows)
 
 
 if __name__ == "__main__":
