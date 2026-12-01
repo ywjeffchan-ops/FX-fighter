@@ -1,0 +1,6 @@
+﻿timestamp_ny,symbol,close_price,has_position,action,confidence,execution,qty,reason
+2026-12-01 11:53:19,NVDA,157.49,True,HOLD,55,SKIPPED,0,急跌後強彈但量能萎縮，12/1量縮收高，趨勢未明，持股續抱觀望
+2026-12-01 11:53:19,AAPL,350.81,False,HOLD,55,SKIPPED,0,自342低點反彈後於358遇阻回落，量能萎縮且跌破短期支撐，趨勢轉為震盪，暫不進場
+2026-12-01 11:53:19,MSFT,474.27,False,HOLD,62,SKIPPED,0,股價自503高點回落，連日收低且跌破短均，12/1收在近日低點附近，趨勢偏弱但量能未明顯放大，方向未明
+2026-12-01 11:53:19,TSLA,424.11,False,BUY,78,BUY_SUBMITTED,11,連續放量突破400關卡並創新高，短均線多頭排列，動能強勁
+2026-12-01 11:53:19,QQQ,667.58,False,BUY,72,SKIPPED,0,連續三日收高並站上短均線，12/1 創近期新高且量能收斂，動能轉強
