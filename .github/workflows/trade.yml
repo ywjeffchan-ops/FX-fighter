@@ -2,12 +2,12 @@ name: AI Paper Trading Bot
 
 on:
   schedule:
-    # 週一至週五 UTC 14:00 ~ 21:00（涵蓋美股冬令/夏令常規交易時段），每小時執行一次
-    - cron: "0 14-21 * * 1-5"
-  workflow_dispatch: # 支援在 GitHub 網頁手動點擊立即測試
+    # 改為每小時第 17 分鐘執行（對應香港時間 22:17 ~ 次日 05:17），避開整點排程擁塞
+    - cron: "17 14-21 * * 1-5"
+  workflow_dispatch:
 
 permissions:
-  contents: write # 允許工作流程將更新後的 trade_log.csv 推回儲存庫
+  contents: write
 
 jobs:
   run-bot:
