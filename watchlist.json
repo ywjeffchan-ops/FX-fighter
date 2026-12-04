@@ -1,18 +1,6 @@
 {
-  "AAPL": "Tech",
-  "MSFT": "Tech",
-  "GOOGL": "Tech",
-  "AMZN": "Tech",
-  "META": "Tech",
-  "NVDA": "Semi",
-  "AMD": "Semi",
-  "AVGO": "Semi",
-  "TSM": "Semi",
-  "TSLA": "Momentum",
-  "PLTR": "Momentum",
-  "COIN": "Momentum",
-  "NFLX": "Momentum",
-  "QQQ": "ETF",
-  "SPY": "ETF",
-  "IWM": "ETF"
+  "Semi": ["NVDA", "AMD", "AVGO", "TSM"],
+  "Tech": ["META", "GOOGL", "AMZN", "APP"],
+  "Momentum": ["TSLA", "PLTR", "MSTR", "COIN"],
+  "ETF": ["TQQQ", "SOXL", "QQQ", "NVDL"]
 }
